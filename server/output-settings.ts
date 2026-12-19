@@ -3,7 +3,7 @@ import { firstMediaDate } from "../packages/media-date.js";
 import path from "node:path";
 import { z } from "zod";
 import type { DownloadItem } from "./database.js";
-import { outputSettings, renderOutputPath, validateOutputTemplate, type RecordingPreset } from "../packages/output-settings.js";
+import { highResolutionHeight, outputSettings, presetForHeight, renderOutputPath, validateOutputTemplate, type PresetOverride, type RecordingPreset } from "../packages/output-settings.js";
 import { liveCrawlBudgetPresetIds } from "../packages/live-budget.js";
 
 const template = (kind: "path" | "filename") => z.string().superRefine((value, context) => {
@@ -22,6 +22,10 @@ export const settingsSchema = z.object({
   autoRecordMinBytes: z.number().int().min(0).max(2_000_000_000).optional(),
   outputPathTemplate: template("path").optional(), outputFilenameTemplate: template("filename").optional(),
   recordingPreset: z.enum(["source", "h264-high", "h264-small", "h265"]).optional(),
+  recordingPresetHd: z.enum(["", "source", "h264-high", "h264-small", "h265"]).optional(),
+  maxConcurrentEncodes: z.number().int().min(1).max(8).optional(),
+  segmentMaxMinutes: z.number().int().min(0).max(1440).optional(),
+  segmentMaxMegabytes: z.number().int().min(0).max(1_048_576).optional(),
   // Presets rather than a free number: the ceiling is what keeps a plugin's sweep budget below
   // the provider envelope, and the envelope below the page's own timeouts.
   liveCrawlBudgetPreset: z.enum(liveCrawlBudgetPresetIds).optional(),
@@ -34,12 +38,12 @@ export const settingsSchema = z.object({
   recordingMaxHeight: z.number().int().min(0).max(4320).optional(),
 });
 
-export function downloadOutputPath(settings: Record<string, unknown>, item: DownloadItem, performer: string, site: string, originalFilename: string): string {
+export function downloadOutputPath(settings: Record<string, unknown>, item: DownloadItem, performer: string, site: string, originalFilename: string, ...overrides: Array<PresetOverride | undefined>): string {
   const options = outputSettings(settings); const original = path.parse(originalFilename);
   const stamp = (item.metadata.live === true
     ? firstMediaDate(item.downloadStartedAt, item.createdAt)
     : firstMediaDate(item.publishedAt, item.createdAt)) ?? "unknown";
-  const extension = item.metadata.live === true && item.mediaType === "video" && options.recordingPreset && options.recordingPreset !== "source" ? ".mp4" : original.ext;
+  const extension = item.metadata.live === true && item.mediaType === "video" && [undefined, highResolutionHeight].some((height) => presetForHeight(options, height, ...overrides) !== "source") ? ".mp4" : original.ext;
   return renderOutputPath(options, {
     performer, site, filename: original.name, title: item.title || original.name, id: item.id,
     date: stamp.slice(0, 10), time: stamp.slice(11, 19).replaceAll(":", "-"), year: stamp.slice(0, 4), month: stamp.slice(5, 7), day: stamp.slice(8, 10),

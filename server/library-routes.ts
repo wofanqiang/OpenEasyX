@@ -103,11 +103,28 @@ export function registerLibraryRoutes(app: FastifyInstance<any, any, any, any>, 
   });
   app.post("/api/scan", async () => catalog.scan());
   app.get("/api/scan/status", async () => catalog.status);
+  // A group is a set of performer folders: filtering by one narrows the query to its members.
+  const groupedQuery = (value: Record<string, string | undefined>) => {
+    const query = libraryQuery(value);
+    if (value.group) query.performers = downloadDb.groupPerformerNames(value.group.slice(0, 100));
+    return query;
+  };
   app.get<{ Querystring: Record<string, string | undefined> }>("/api/library", async (request) => {
-    const result = libraryDb.listMedia(libraryQuery(request.query));
+    const result = libraryDb.listMedia(groupedQuery(request.query));
     return { ...result, items: result.items.map(payload) };
   });
-  app.get<{ Querystring: Record<string, string | undefined> }>("/api/library/playlist", async (request) => ({ ids: libraryDb.playlist(libraryQuery(request.query)) }));
+  app.get<{ Querystring: Record<string, string | undefined> }>("/api/library/playlist", async (request) => ({ ids: libraryDb.playlist(groupedQuery(request.query)) }));
+  app.get("/api/library-groups", async () => {
+    const stored = new Map(libraryDb.performers().map((performer) => [performer.name.toLowerCase(), performer]));
+    return downloadDb.listGroups().map((group) => {
+      const names = downloadDb.groupPerformerNames(group.id);
+      const members = names.map((name) => stored.get(name.toLowerCase())).filter((performer): performer is NonNullable<typeof performer> => !!performer);
+      const cover = members.length ? libraryDb.getMedia(members[0].coverId) : undefined;
+      return { id: group.id, name: group.name, performers: names, count: members.reduce((sum, performer) => sum + performer.count, 0),
+        videos: members.reduce((sum, performer) => sum + performer.videos, 0), images: members.reduce((sum, performer) => sum + performer.images, 0),
+        coverUrl: cover ? payload(cover).thumbnailUrl : "" };
+    });
+  });
   // Entries the library hides are filtered out of every listing below, and they are hidden exactly
   // when a read failed, so there used to be no way back except editing the database over SSH.
   app.get<{ Querystring: Record<string, string | undefined> }>("/api/library/hidden", async (request) => (
@@ -147,8 +164,8 @@ export function registerLibraryRoutes(app: FastifyInstance<any, any, any, any>, 
     return { ...performer, coverUrl: cover ? payload(cover).thumbnailUrl : "" };
   }));
   app.get<{ Querystring: Record<string, string | undefined> }>("/api/facets", async (request) => {
-    const query = libraryQuery(request.query);
-    return libraryDb.facets({ performer: query.performer, watched: query.watched });
+    const query = groupedQuery(request.query);
+    return libraryDb.facets({ performer: query.performer, performers: query.performers, watched: query.watched });
   });
   app.get<{ Params: { id: string } }>("/api/media/:id", async (request) => payload(requiredMedia(request.params.id)));
 

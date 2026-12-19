@@ -40,6 +40,8 @@ export type LibraryQuery = {
   q?: string;
   kind?: MediaKind | "";
   performer?: string;
+  /** Restrict to these performer folders (a group's members); an empty list matches nothing. */
+  performers?: string[];
   source?: string;
   favorite?: boolean;
   history?: boolean;
@@ -326,6 +328,10 @@ export class LibraryDatabase {
     }
     if (query.kind) { where.push("m.kind=?"); values.push(query.kind); }
     if (query.performer) { where.push("m.performer=? COLLATE NOCASE"); values.push(query.performer); }
+    if (query.performers) {
+      if (!query.performers.length) where.push("0");
+      else { where.push(`m.performer COLLATE NOCASE IN (${query.performers.map(() => "?").join(",")})`); values.push(...query.performers); }
+    }
     if (query.source) { where.push("m.source=? COLLATE NOCASE"); values.push(query.source); }
     if (query.favorite) where.push("COALESCE(p.favorite,0)=1");
     if (query.history) where.push("p.last_viewed_at IS NOT NULL");
@@ -363,6 +369,10 @@ export class LibraryDatabase {
     }
     if (query.kind) { where.push("m.kind=?"); values.push(query.kind); }
     if (query.performer) { where.push("m.performer=? COLLATE NOCASE"); values.push(query.performer); }
+    if (query.performers) {
+      if (!query.performers.length) where.push("0");
+      else { where.push(`m.performer COLLATE NOCASE IN (${query.performers.map(() => "?").join(",")})`); values.push(...query.performers); }
+    }
     if (query.source) { where.push("m.source=? COLLATE NOCASE"); values.push(query.source); }
     if (query.favorite) where.push("COALESCE(p.favorite,0)=1");
     if (query.history) where.push("p.last_viewed_at IS NOT NULL");
@@ -455,11 +465,15 @@ export class LibraryDatabase {
     }));
   }
 
-  facets(query: Pick<LibraryQuery, "performer" | "watched"> = {}) {
+  facets(query: Pick<LibraryQuery, "performer" | "performers" | "watched"> = {}) {
     const performers = this.performers();
     const where = ["m.missing=0", "m.playable=1", "m.source<>''"];
     const values: SQLInputValue[] = [];
     if (query.performer) { where.push("m.performer=? COLLATE NOCASE"); values.push(query.performer); }
+    if (query.performers) {
+      if (!query.performers.length) where.push("0");
+      else { where.push(`m.performer COLLATE NOCASE IN (${query.performers.map(() => "?").join(",")})`); values.push(...query.performers); }
+    }
     if (query.watched === "unseen") where.push("p.last_viewed_at IS NULL AND COALESCE(p.progress_seconds,0)=0 AND COALESCE(p.view_count,0)=0");
     if (query.watched === "progress") where.push("COALESCE(p.progress_seconds,0)>0 AND COALESCE(p.completed,0)=0");
     if (query.watched === "unfinished") where.push("COALESCE(p.completed,0)=0");

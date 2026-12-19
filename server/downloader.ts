@@ -12,7 +12,7 @@ import type { PluginManager } from "./plugin-manager.js";
 import type { LogWriter } from "./log-store.js";
 import { filenameFromUrl, safeSegment } from "./utils.js";
 import { downloadOutputPath, recordingEncodingArgs } from "./output-settings.js";
-import { outputSettings } from "../packages/output-settings.js";
+import { outputSettings, presetForHeight, segmentLimits } from "../packages/output-settings.js";
 import { SINGLE_INPUT_MARKER, captureInputPreference, chooseDirectCaptureInput, liveCamFor, livePageUrl, liveRecordingRequest } from "../packages/live-capture.js";
 import { avSyncPlan, readAvSyncSidecar, startAvSyncMeasurement, type AvSyncWatcher } from "../packages/av-sync-measure.js";
 import type { LiveStream, MediaCandidate } from "../packages/plugin-sdk/index.js";
@@ -676,7 +676,7 @@ export class DownloadQueue {
     const item = this.requiredItem(itemId); if (item.storagePath) return item.storagePath;
     const performer = this.db.getPerformer(item.performerId); const source = this.db.getSource(item.sourceId);
     const fallback = `${item.externalId}.${item.mediaType === "image" ? "jpg" : item.mediaType === "video" ? "mp4" : "bin"}`;
-    return downloadOutputPath(this.db.getSettings(), item, performer?.name ?? "Unknown", source?.domain ?? "unknown", item.filename ?? fallback);
+    return downloadOutputPath(this.db.getSettings(), item, performer?.name ?? "Unknown", source?.domain ?? "unknown", item.filename ?? fallback, performer ? this.db.groupOfPerformer(performer.id) : undefined);
   }
 
   private requiredItem(itemId: string) {
@@ -895,6 +895,8 @@ export class DownloadQueue {
       const performer = this.db.getPerformer(item.performerId); const source = this.db.getSource(item.sourceId);
       if (!performer || !source) throw new Error("The performer or source no longer exists");
       const settings = outputSettings(this.db.getSettings());
+      // Resolution order: source > group > global.
+      const group = this.db.groupOfPerformer(performer.id);
       const resolutionController = new AbortController(); control.abort = resolutionController;
       const context = this.plugins.context(item.pluginId, resolutionController.signal);
       const candidate: MediaCandidate = {
@@ -941,7 +943,7 @@ export class DownloadQueue {
       const fallback = `${item.externalId}.${item.mediaType === "image" ? "jpg" : item.mediaType === "video" ? "mp4" : "bin"}`;
       const requestUrl = request.kind === "command" ? item.pageUrl ?? item.externalId : request.url;
       const filename = safeSegment(request.filename ?? item.filename ?? filenameFromUrl(requestUrl, fallback), fallback);
-      const destination = path.join(this.mediaRoot, downloadOutputPath(settings, item, performer.name, source.domain, filename));
+      const destination = path.join(this.mediaRoot, downloadOutputPath(settings, item, performer.name, source.domain, filename, group));
       this.prepareOutputDirectory(path.dirname(destination));
       temporaryDirectory = path.join(this.downloadsRoot, safeSegment(item.id, "download"));
       // Resume rules: a retry keeps the staging directory so the partial file can be
@@ -990,15 +992,18 @@ export class DownloadQueue {
           // A10: a resumed segmented capture starts after the parts already on disk.
           "{segmentStart}": String(segmentStart),
         };
-        await this.runCommandDownload(request.command, request.args.map((argument) => {
-          for (const [placeholder, value] of Object.entries(placeholders)) argument = argument.replaceAll(placeholder, value);
-          return argument;
-        }), temporaryDirectory, item.expectedBytes, reportProgress, control, avWatcher?.onStderr, request.requireSuccessfulExit,
-          // A backfill download yields to the broadcasts sharing this machine; a live capture is
-          // the thing they yield to, so it keeps the default priority. A live capture also carries
-          // the stall bound into the recorder, so the wrapper restarts a wedged ffmpeg on the same
-          // schedule this queue would otherwise kill the whole group on.
-          { priority: downloadPriority(isLiveItem), env: isLiveItem ? { ...process.env, EASYX_LIVE_STALL_MS: String(stallTimeoutMs) } : undefined });
+        const splitTimer = isLiveItem ? this.watchSegmentLimits(item, control, temporaryDirectory, segmentLimits(settings, group)) : undefined;
+        try {
+          await this.runCommandDownload(request.command, request.args.map((argument) => {
+            for (const [placeholder, value] of Object.entries(placeholders)) argument = argument.replaceAll(placeholder, value);
+            return argument;
+          }), temporaryDirectory, item.expectedBytes, reportProgress, control, avWatcher?.onStderr, request.requireSuccessfulExit,
+            // A backfill download yields to the broadcasts sharing this machine; a live capture is
+            // the thing they yield to, so it keeps the default priority. A live capture also carries
+            // the stall bound into the recorder, so the wrapper restarts a wedged ffmpeg on the same
+            // schedule this queue would otherwise kill the whole group on.
+            { priority: downloadPriority(isLiveItem), env: isLiveItem ? { ...process.env, EASYX_LIVE_STALL_MS: String(stallTimeoutMs) } : undefined });
+        } finally { if (splitTimer) clearInterval(splitTimer); }
         // Live captures land as MPEG-TS (capture.ts); remux to MP4 in place and
         // delete the TS so every downstream step only ever sees a .mp4 file.
         // Gated on the TS file actually existing so non-TS captures are untouched.
@@ -1126,9 +1131,10 @@ export class DownloadQueue {
         checksum = append ? await this.hashFile(temporary) : hash.digest("hex");
       }
       if (control.action === "cancel" || control.action === "delete") throw new Error("Download cancelled");
-      if (item.mediaType === "video" && item.metadata.live === true && settings.recordingPreset && settings.recordingPreset !== "source") {
+      const livePreset = presetForHeight(settings, undefined, group);
+      if (item.mediaType === "video" && item.metadata.live === true && livePreset !== "source") {
         const encoded = path.join(temporaryDirectory, "encoded.mp4");
-        const preset = settings.recordingPreset;
+        const preset = livePreset;
         // Keep a "cancel"/"delete" so the re-encode is aborted and the item ends cancelled/deleted.
         if (control.action === "stop") control.action = undefined; control.encoding = true;
         this.db.setItemStatus(item.id, "downloading", { progress: 0.99 });
@@ -1731,6 +1737,25 @@ export class DownloadQueue {
   // output directory, so no walk here ever needs to recurse (A2). This is the FLAT total,
   // derived copies included, because the recovery cap must account for every byte a rescued
   // directory actually occupies -- the progress poll reports `receivedBytes` instead (A11).
+  /**
+   * End a live recording once it reaches the configured duration or size, saving it and letting
+   * the room stay eligible so the next check starts a new video. This is "Stop and save", not cancel.
+   */
+  private watchSegmentLimits(item: DownloadItem, control: ActiveDownload, directory: string, limits: ReturnType<typeof segmentLimits>) {
+    const maxMs = limits.segmentMaxMinutes * 60_000; const maxBytes = limits.segmentMaxMegabytes * 1024 * 1024;
+    if (!maxMs && !maxBytes) return undefined;
+    const started = Date.now();
+    const timer = setInterval(() => {
+      if (control.action || control.paused || control.encoding) return;
+      const reason = maxMs && Date.now() - started >= maxMs ? "duration" : maxBytes && this.directoryBytes(directory) >= maxBytes ? "size" : undefined;
+      if (!reason) return;
+      this.writeLog?.("info", "download", "Recording reached its segment limit; saving it and starting a new video", { itemId: item.id, title: item.title, reason });
+      try { this.stopRecording(item.id); } catch { /* already finishing */ }
+    }, 5000);
+    timer.unref();
+    return timer;
+  }
+
   private directoryBytes(directory: string): number {
     try {
       return fs.readdirSync(directory, { withFileTypes: true }).reduce((total, entry) => {
