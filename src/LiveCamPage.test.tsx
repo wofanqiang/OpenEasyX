@@ -93,7 +93,8 @@ describe("Live Cam availability", () => {
     const pending = { ...previous, items: [], total: 0, providers: [{ ...previous.providers[0], count: 0, pending: true }], complete: false };
     expect(mergeLiveCamRefresh(previous, pending)).toMatchObject({ items: previous.items, total: 1 });
     expect(mergeLiveCamRefresh(previous, { ...pending, complete: true })).toMatchObject({ items: [], total: 0 });
-    expect(mergeLiveCamRefresh(null, pending)).toEqual(pending);
+    // A pending source with no previous snapshot has no confirmed count; it must not claim 0.
+    expect(mergeLiveCamRefresh(null, pending)).toEqual({ ...pending, providers: [{ ...pending.providers[0], count: undefined }] });
   });
 
   it("stops advertising a provider that never answered as still loading", () => {

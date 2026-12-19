@@ -14,17 +14,35 @@ export type LiveCam = {
   providerId: string; providerName: string; favorite?: boolean; online?: boolean; performerId?: string; autoRecord?: boolean; statusUnavailable?: boolean;
 };
 type LiveCamFavorite = Pick<LiveCam, "providerId" | "id" | "username" | "title" | "pageUrl" | "thumbnailUrl">;
-type Provider = { id: string; name: string; ok: boolean; count: number; pending?: boolean; error?: string; warning?: string };
+type Provider = { id: string; name: string; ok: boolean; count?: number; pending?: boolean; error?: string; warning?: string };
 type LiveCamResult = { available: boolean; reason?: string; items: LiveCam[]; total: number; page: number; pageSize: number; pages: number; providers: Provider[]; complete?: boolean };
 
-export function mergeLiveCamRefresh(previous: LiveCamResult | null, next: LiveCamResult): LiveCamResult {
-  if (!previous || next.complete) return next;
-  const pending = new Set(next.providers.filter((provider) => provider.pending).map((provider) => provider.id));
+export function mergeLiveCamRefresh(previous: LiveCamResult | null, next: LiveCamResult, providerId = ""): LiveCamResult {
+  // The API sends zero placeholders for pending, failed and unrequested sources.
+  // Carry only their counts forward. The new status still controls the grid.
+  const known = new Map(previous?.providers.map((provider) => [provider.id, provider.count]));
+  const providers = next.providers.map((provider) => {
+    const queried = !providerId || providerId === provider.id;
+    if (queried && provider.ok && !provider.pending && Number.isFinite(provider.count)) return provider;
+    return { ...provider, count: known.get(provider.id) };
+  });
+  if (!previous || next.complete) return { ...next, providers };
+  const pending = new Set(providers.filter((provider) => provider.pending).map((provider) => provider.id));
   const retained = previous.items.filter((cam) => pending.has(cam.providerId));
-  const total = next.total + previous.providers.filter((provider) => pending.has(provider.id)).reduce((sum, provider) => sum + provider.count, 0);
-  return { ...next, total, pages: Math.max(1, Math.ceil(total / next.pageSize)),
+  const total = next.total + providers.reduce((sum, provider) => sum + (provider.pending ? provider.count ?? 0 : 0), 0);
+  return { ...next, providers, total, pages: Math.max(1, Math.ceil(total / next.pageSize)),
     items: [...next.items, ...retained].sort((a, b) => Number(!b.statusUnavailable && b.online !== false) - Number(!a.statusUnavailable && a.online !== false) || (b.viewers ?? 0) - (a.viewers ?? 0)).slice(0, next.pageSize),
   };
+}
+
+export function LiveCamSourceOptions({ providers, loading }: { providers: Provider[]; loading: boolean }) {
+  const counts = providers.flatMap((provider) => provider.count ?? []);
+  const all = counts.length ? counts.reduce((sum, count) => sum + count, 0).toLocaleString() + (counts.length < providers.length ? "+" : "")
+    : loading ? "loading\u2026" : "\u2014";
+  return <>
+    <option value="">All live sources ({all})</option>
+    {providers.map((provider) => <option key={provider.id} value={provider.id}>{provider.name} ({provider.count?.toLocaleString() ?? (loading && provider.pending ? "loading\u2026" : "\u2014")})</option>)}
+  </>;
 }
 
 // A provider that never answers would otherwise be advertised as "loading…" forever: the stream
@@ -400,7 +418,7 @@ export function LiveCamPage({ preset, route, open }: { preset: LiveCamPreset; ro
     return () => window.clearInterval(timer);
   }, [loading, refreshing]);
   const reset = (action: () => void) => { action(); setPage(1); };
-  const providers = result?.providers ?? []; const allCount = providers.filter((provider) => provider.ok && !provider.pending).reduce((sum, provider) => sum + provider.count, 0);
+  const providers = result?.providers ?? []; const allCount = providers.filter((provider) => provider.ok && !provider.pending).reduce((sum, provider) => sum + (provider.count ?? 0), 0);
   const loadedProviders = providers.filter((provider) => !provider.pending).length;
   // Providers that stopped reporting without a payload: either the stream guard fired or the
   // provider failed outright. Both are surfaced as "unavailable" instead of a permanent spinner.
@@ -412,7 +430,7 @@ export function LiveCamPage({ preset, route, open }: { preset: LiveCamPreset; ro
     <div className="library-intro live-intro"><div><p>LIVE NOW</p><h2>Live Cam</h2><span>Public live rooms aggregated by your installed Open EasyX source plugins</span></div><button className="quiet" onClick={() => setRefresh((value) => value + 1)}><RefreshCw className={loading || refreshing ? "spin" : ""}/>Refresh</button></div>
     {result?.available !== false && <div className="live-filters">
       <label><Search/><input ref={searchInput} defaultValue={search} onChange={(event) => { const value = event.currentTarget.value; window.clearTimeout(searchTimer.current); searchTimer.current = window.setTimeout(() => { setSearch(value); setPage(1); }, 300); }} placeholder="Search live cams or tags…"/></label>
-      <label><Radio/><select aria-label="Filter live provider" value={providerId} onChange={(event) => reset(() => setProviderId(event.target.value))}><option value="">All live sources ({allCount.toLocaleString()}{loading ? "+" : ""})</option>{providers.map((provider) => <option key={provider.id} value={provider.id}>{provider.name} ({provider.pending ? "loading…" : provider.ok ? provider.count.toLocaleString() : "unavailable"})</option>)}</select></label>
+      <label><Radio/><select aria-label="Filter live provider" value={providerId} onChange={(event) => reset(() => setProviderId(event.target.value))}><option value="">All live sources ({allCount.toLocaleString()}{loading ? "+" : ""})</option>{providers.map((provider) => <option key={provider.id} value={provider.id}>{provider.name} ({provider.pending ? "loading…" : provider.ok ? (provider.count ?? 0).toLocaleString() : "unavailable"})</option>)}</select></label>
       <div className="live-genders"><button className={favoritesOnly ? "active favorite" : "favorite"} onClick={() => reset(() => setFavoritesOnly((value) => !value))}><Star fill={favoritesOnly ? "currentColor" : "none"}/>Favorites</button><button className={!gender ? "active" : ""} onClick={() => reset(() => setGender(""))}>All</button>{[["female", "Women"], ["male", "Men"], ["couple", "Couples"], ["trans", "Trans"]].map(([value, label]) => <button key={value} className={gender === value ? "active" : ""} onClick={() => reset(() => setGender(value as LiveCamPreset["gender"]))}>{label}</button>)}</div>
     </div>}
 
@@ -420,7 +438,7 @@ export function LiveCamPage({ preset, route, open }: { preset: LiveCamPreset; ro
       : result?.available === false ? <LiveCamUnavailable reason={result.reason ?? "No live-cam provider is available in Open EasyX."}/>
       : result && !result.providers.length ? <div className="live-unavailable compact"><span><Radio/></span><h2>No live-cam plugin installed</h2><small>Install a live provider such as Chaturbate Live from Plugins. It will appear here automatically.</small></div>
       : result?.items.length ? <>
-        <div className="live-summary"><b>{result.total.toLocaleString()}{loading || refreshing ? "+" : ""} {favoritesOnly ? (result.total === 1 ? "favorite creator" : "favorite creators") : (result.total === 1 ? "live cam" : "live cams")}</b><span>{loading || refreshing ? `Loading sources ${loadedProviders}/${result.providers.length}` : stalledProviders.length ? `${stalledProviders.map((provider) => provider.name).join(", ")} did not respond · showing partial results` : favoritesOnly ? `${onlineFavorites.length} live on this page` : `${result.providers.filter((provider) => provider.ok && provider.count > 0).length} active sources`}</span></div>
+        <div className="live-summary"><b>{result.total.toLocaleString()}{loading || refreshing ? "+" : ""} {favoritesOnly ? (result.total === 1 ? "favorite creator" : "favorite creators") : (result.total === 1 ? "live cam" : "live cams")}</b><span>{loading || refreshing ? `Loading sources ${loadedProviders}/${result.providers.length}` : stalledProviders.length ? `${stalledProviders.map((provider) => provider.name).join(", ")} did not respond · showing partial results` : favoritesOnly ? `${onlineFavorites.length} live on this page` : `${result.providers.filter((provider) => provider.ok && (provider.count ?? 0) > 0).length} active sources`}</span></div>
         {favoritesOnly ? <div className="favorite-live-sections">{onlineFavorites.length > 0 && <section><h3><i/>Live now</h3>{camGrid(onlineFavorites)}</section>}{offlineFavorites.length > 0 && <section className="offline"><h3><i/>Offline</h3>{camGrid(offlineFavorites)}</section>}</div> : camGrid(result.items)}
         {/* Pagination is driven by page bounds only. Tying it to `loading` used to grey out Next for the
             whole time a slow provider kept the SSE stream open, so users saw the bar but could not click. */}
