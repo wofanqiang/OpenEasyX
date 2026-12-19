@@ -1,11 +1,13 @@
-import { useEffect, useRef, useState } from "react";
-import { AlertTriangle, ArrowLeft, Captions, Check, Clock3, Grid3X3, Heart, LoaderCircle, Maximize, Minimize, Pause, Play, RefreshCw, Trash2, Upload, Volume2, VolumeX } from "lucide-react";
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { AlertTriangle, ArrowLeft, Captions, Check, Clock3, FastForward, Grid3X3, Heart, LoaderCircle, Maximize, Minimize, Pause, Play, RefreshCw, Trash2, Upload, Volume2, VolumeX, ZoomOut } from "lucide-react";
 import { api } from "./api";
 import { initialAutoplay, nextMediaId, PHOTO_AUTOPLAY_SECONDS } from "./playback";
 import { loadPlayerAudio, savePlayerAudio } from "./player-audio";
 import { monitorVideoStalls } from "./video-stall-recovery";
 import { usePlayerFullscreen } from "./player-fullscreen";
 import { createControlsAutoHide } from "./player-controls";
+import { clampZoom, createPlayerGestures, HOLD_PLAYBACK_RATE, NO_ZOOM, pinchZoom, SEEK_STEP_SECONDS, type GesturePoint, type GestureSide, type ZoomState } from "./player-gestures";
+import "./player-gestures.css";
 import "./player.css";
 import "./photo-player.css";
 import "./watch-page.css";
@@ -75,6 +77,65 @@ export function PlayerViewer({ media, context, autoStart = false, readOnly = fal
   const autoHide = useRef<ReturnType<typeof createControlsAutoHide>>(undefined);
   autoHide.current ??= createControlsAutoHide({ show: () => setControls(true), hide: () => setControls(false), paused: () => video.current?.paused ?? true, pinned: () => captionMenuOpen.current });
   const reveal = () => autoHide.current?.reveal();
+
+  // Touch gestures: handlers live in a ref so the recognizer is created once.
+  const surface = useRef<HTMLDivElement>(null);
+  const [zoom, setZoom] = useState<ZoomState>(NO_ZOOM); const zoomRef = useRef(zoom); zoomRef.current = zoom;
+  const zoomStart = useRef<ZoomState | undefined>(undefined);
+  const [seekFlash, setSeekFlash] = useState<{ side: GestureSide; seconds: number; key: number } | undefined>(undefined);
+  const seekFlashTimer = useRef<number | undefined>(undefined);
+  const holdRate = useRef(1);
+  const [speedHold, setSpeedHold] = useState(false);
+  const surfaceSize = () => { const rect = surface.current?.getBoundingClientRect(); return { width: rect?.width ?? 0, height: rect?.height ?? 0 }; };
+  const gesture = useRef({
+    tap: (_pointerType: string) => {}, doubleTap: (_side: GestureSide, _pointerType: string) => {},
+    holdStart: () => {}, holdEnd: () => {},
+    pinch: (_scale: number, _x: number, _y: number, _sx: number, _sy: number) => {}, pinchEnd: () => {},
+    pan: (_dx: number, _dy: number) => {}, panEnd: () => {},
+  });
+  gesture.current = {
+    tap: (pointerType) => {
+      if (pointerType === "mouse") { togglePlayback(); return; }
+      if (controls && playing) { autoHide.current?.cancel(); setControls(false); } else reveal();
+    },
+    doubleTap: (side, pointerType) => {
+      if (pointerType === "mouse") { void toggleFullscreen(); return; }
+      const step = side === "right" ? SEEK_STEP_SECONDS : -SEEK_STEP_SECONDS;
+      seek(currentTime + step);
+      window.clearTimeout(seekFlashTimer.current);
+      setSeekFlash((flash) => ({ side, seconds: flash && flash.side === side ? flash.seconds + SEEK_STEP_SECONDS : SEEK_STEP_SECONDS, key: (flash?.key ?? 0) + 1 }));
+      seekFlashTimer.current = window.setTimeout(() => setSeekFlash(undefined), 700);
+    },
+    holdStart: () => {
+      const element = video.current; if (!element) return;
+      holdRate.current = element.playbackRate || 1; element.playbackRate = HOLD_PLAYBACK_RATE; setSpeedHold(true);
+      if (element.paused) safePlay(element);
+    },
+    holdEnd: () => { const element = video.current; if (element) element.playbackRate = holdRate.current; setSpeedHold(false); },
+    pinch: (scale, x, y, startX, startY) => {
+      zoomStart.current ??= zoomRef.current;
+      const { width, height } = surfaceSize();
+      setZoom(pinchZoom(zoomStart.current, scale, x, y, startX, startY, width, height));
+    },
+    pinchEnd: () => { zoomStart.current = undefined; setZoom((value) => value.scale < 1.05 ? NO_ZOOM : value); },
+    pan: (dx, dy) => { const { width, height } = surfaceSize(); setZoom((value) => clampZoom({ ...value, x: value.x + dx, y: value.y + dy }, width, height)); },
+    panEnd: () => {},
+  };
+  const recognizer = useRef<ReturnType<typeof createPlayerGestures>>(undefined);
+  recognizer.current ??= createPlayerGestures({
+    width: () => surfaceSize().width,
+    zoomed: () => zoomRef.current.scale > 1,
+    actions: {
+      tap: (pointerType) => gesture.current.tap(pointerType), doubleTap: (side, pointerType) => gesture.current.doubleTap(side, pointerType),
+      holdStart: () => gesture.current.holdStart(), holdEnd: () => gesture.current.holdEnd(),
+      pinch: (scale, x, y, sx, sy) => gesture.current.pinch(scale, x, y, sx, sy), pinchEnd: () => gesture.current.pinchEnd(),
+      pan: (dx, dy) => gesture.current.pan(dx, dy), panEnd: () => gesture.current.panEnd(),
+    },
+  });
+  const gesturePoint = (event: ReactPointerEvent<HTMLDivElement>): GesturePoint => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    return { id: event.pointerId, x: event.clientX - rect.left, y: event.clientY - rect.top, pointerType: event.pointerType || "mouse", time: event.timeStamp || performance.now() };
+  };
   const deleteCurrent = async () => {
     if (!remove || deleting) return;
     if (!window.confirm(`Permanently delete "${media.title}"? This cannot be undone.`)) return;
@@ -180,7 +241,13 @@ export function PlayerViewer({ media, context, autoStart = false, readOnly = fal
 
   return <article className="watch-page">
     <div className="theater-stage">{media.kind === "video" ? <div ref={player} className={`custom-player ${pageFullscreen ? "page-fullscreen" : ""} ${controls || !playing ? "controls-visible" : "controls-hidden"}`} tabIndex={0} onMouseMove={reveal} onTouchStart={reveal} onMouseLeave={() => playing && !captionMenu && setControls(false)}>
-      <div className="player-surface" onClick={togglePlayback} onDoubleClick={() => void toggleFullscreen()}><video ref={video} src={media.streamUrl} poster={media.thumbnailUrl} playsInline preload="metadata" autoPlay={autoStart}
+      <div ref={surface} className="player-surface"
+        onPointerDown={(event) => { if (event.button > 0) return; event.currentTarget.setPointerCapture?.(event.pointerId); recognizer.current?.down(gesturePoint(event)); }}
+        onPointerMove={(event) => recognizer.current?.move(gesturePoint(event))}
+        onPointerUp={(event) => recognizer.current?.up(gesturePoint(event))}
+        onPointerCancel={(event) => recognizer.current?.cancel(gesturePoint(event))}
+        onContextMenu={(event) => { if (speedHold) event.preventDefault(); }}>
+      <video ref={video} style={zoom.scale > 1 ? { transform: `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.scale})`, transformOrigin: "0 0" } : undefined} src={media.streamUrl} poster={media.thumbnailUrl} playsInline preload="metadata" autoPlay={autoStart}
         onLoadedMetadata={(event) => { const element = event.currentTarget; const resumeAt = recoveryPosition.current; recoveryPosition.current = undefined; setDuration(element.duration || media.duration || 0); element.volume = initialAudio.current.volume; element.muted = initialAudio.current.muted; element.currentTime = resumeAt !== undefined ? Math.min(resumeAt, Number.isFinite(element.duration) ? Math.max(0, element.duration - 0.1) : resumeAt) : !media.completed && media.progressSeconds > 0 && media.progressSeconds < element.duration - 5 ? media.progressSeconds : 0; if ((resumeAt !== undefined || autoStart) && element.paused) safePlay(element); }}
         onError={(event) => { const code = event.currentTarget.error?.code; failPlayback(code === 3 || code === 4 ? "This video could not be decoded. Its format may not be supported by this browser." : "The video could not be loaded. Check the connection and try again."); }}
         onTimeUpdate={(event) => { setCurrentTime(event.currentTarget.currentTime); void save(); }} onProgress={(event) => { const element = event.currentTarget; if (element.buffered.length) setBuffered(element.buffered.end(element.buffered.length - 1)); }}
@@ -190,6 +257,9 @@ export function PlayerViewer({ media, context, autoStart = false, readOnly = fal
       </video></div>
       {playbackError && <div className="player-error" role="alert"><AlertTriangle/><b>Video playback interrupted</b><span>{playbackError}</span><button className="quiet" onClick={() => { reloadPlayback(); setRetry((value) => value + 1); }}><RefreshCw/>Try again</button></div>}
       {waiting && !playbackError && <div className="player-buffering"><LoaderCircle className="spin"/></div>}{!playing && !waiting && !playbackError && <button className="player-center-play" onClick={togglePlayback} aria-label="Play"><Play fill="currentColor"/></button>}
+      {speedHold && <div className="player-speed-badge" aria-live="polite"><FastForward fill="currentColor"/>{HOLD_PLAYBACK_RATE}× speed</div>}
+      {zoom.scale > 1 && <button className="player-zoom-reset" onClick={() => setZoom(NO_ZOOM)} aria-label="Reset zoom"><ZoomOut/>{zoom.scale.toFixed(1)}×</button>}
+      {seekFlash && <div className={`player-seek-flash ${seekFlash.side}`} key={seekFlash.key}>{seekFlash.side === "right" ? "+" : "−"}{seekFlash.seconds}s</div>}
       <div className="player-controls" onClick={(event) => event.stopPropagation()}><div className="player-timeline"><span className="player-buffered" style={{ width: `${bufferedProgress}%` }}/><span className="player-elapsed" style={{ width: `${progress}%` }}/><input type="range" min="0" max={duration || 0} step="0.1" value={Math.min(currentTime, duration || 0)} onChange={(event) => seek(Number(event.target.value))} aria-label="Video position"/></div>
         <div className="player-control-row"><div className="player-controls-left"><button className="player-icon-button" onClick={togglePlayback} aria-label={playing ? "Pause" : "Play"}>{playing ? <Pause fill="currentColor"/> : <Play fill="currentColor"/>}</button><div className="player-volume"><button className="player-icon-button" onClick={toggleMute}>{muted || volume === 0 ? <VolumeX/> : <Volume2/>}</button><input type="range" min="0" max="1" step="0.05" value={muted ? 0 : volume} onChange={(event) => { const element = video.current; if (!element) return; element.volume = Number(event.target.value); element.muted = element.volume === 0; }}/></div><span className="player-time"><b>{playerTime(currentTime)}</b><i>/</i><span>{playerTime(duration)}</span></span></div>
           <div className="player-controls-right"><button className={`player-autoplay ${autoplay ? "active" : ""}`} aria-label="Autoplay" aria-pressed={autoplay} onClick={toggleAutoplay}><span>Auto</span><i/></button>
